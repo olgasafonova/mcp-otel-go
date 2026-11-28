@@ -8,6 +8,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/olgasafonova/mcp-otel-go/mcpotel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -134,9 +135,38 @@ func TestMiddleware_ToolCallError(t *testing.T) {
 		t.Fatalf("expected span 'tools/call nonexistent', got spans: %v", spanNames(spans))
 	}
 
-	if span.Status.Code != codes.Error {
-		t.Errorf("expected error status code %v, got %v", codes.Error, span.Status.Code)
+	// Unknown tool is -32602 (Invalid params), a caller error: the OTel MCP
+	// conventions say it SHOULD NOT be considered an error on the server span.
+	// The code is still recorded, and error.type is absent.
+	if span.Status.Code != codes.Unset {
+		t.Errorf("expected Unset status for caller error -32602, got %v", span.Status.Code)
 	}
+	assertAttribute(t, span, "rpc.status_code", "-32602")
+	assertNoAttribute(t, span, "error.type")
+}
+
+func TestMiddleware_SuccessLeavesStatusUnset(t *testing.T) {
+	// OTel: "Span Status Code MUST be left unset if the instrumented operation
+	// has ended without any errors."
+	s, spanExp, _ := setupServer(t, mcpotel.Config{ServiceName: "test-server"})
+	mcp.AddTool(s, &mcp.Tool{Name: "ok"}, func(_ context.Context, _ *mcp.CallToolRequest, args map[string]any) (*mcp.CallToolResult, any, error) {
+		return nil, nil, nil
+	})
+
+	cs := connect(t, s)
+	if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+
+	span := findSpan(spanExp.GetSpans(), "tools/call ok")
+	if span == nil {
+		t.Fatal("expected span 'tools/call ok'")
+	}
+	if span.Status.Code != codes.Unset {
+		t.Errorf("expected Unset status on success, got %v", span.Status.Code)
+	}
+	assertNoAttribute(t, span, "error.type")
+	assertNoAttribute(t, span, "rpc.status_code")
 }
 
 func TestMiddleware_ToolHandlerError(t *testing.T) {
@@ -175,13 +205,18 @@ func TestMiddleware_ToolHandlerError(t *testing.T) {
 		t.Errorf("expected error status for tool handler error, got %v", span.Status.Code)
 	}
 
-	// Default RedactError records type name, not the message (PII-safe)
-	assertAttribute(t, span, "error.type", "*errors.errorString")
+	// error.type is the semconv value for a tool result with isError set.
+	assertAttribute(t, span, "error.type", "tool_error")
+	// The default RedactError puts the Go type name, not the message, in the
+	// status description (PII-safe).
+	if span.Status.Description != "*errors.errorString" {
+		t.Errorf("status description: got %q, want %q", span.Status.Description, "*errors.errorString")
+	}
 }
 
 func TestMiddleware_RedactErrorFull(t *testing.T) {
 	// Opt-in to full error messages when you know they're PII-free.
-	s, spanExp, _ := setupServer(t, mcpotel.Config{
+	s, spanExp, metricReader := setupServer(t, mcpotel.Config{
 		ServiceName: "test-server",
 		RedactError: mcpotel.ErrorMessageFull,
 	})
@@ -203,8 +238,16 @@ func TestMiddleware_RedactErrorFull(t *testing.T) {
 		t.Fatalf("expected span, got: %v", spanNames(spans))
 	}
 
-	// With ErrorMessageFull, the actual message is recorded
-	assertAttribute(t, span, "error.type", "invalid input format")
+	// With ErrorMessageFull, the actual message goes in the status description
+	if span.Status.Description != "invalid input format" {
+		t.Errorf("status description: got %q, want %q", span.Status.Description, "invalid input format")
+	}
+	// ...and never in error.type, which is also a metric attribute: a full
+	// message there would be high-cardinality and could carry PII.
+	assertAttribute(t, span, "error.type", "tool_error")
+	if got := metricAttr(t, metricReader, "mcp.server.operation.duration", "fail", "error.type"); got != "tool_error" {
+		t.Errorf("metric error.type: got %q, want %q", got, "tool_error")
+	}
 }
 
 func TestMiddleware_RedactURI(t *testing.T) {
@@ -568,6 +611,44 @@ func assertAttribute(t *testing.T, span *tracetest.SpanStub, key, expected strin
 		}
 	}
 	t.Errorf("attribute %q not found on span %q", key, span.Name)
+}
+
+func assertNoAttribute(t *testing.T, span *tracetest.SpanStub, key string) {
+	t.Helper()
+	for _, attr := range span.Attributes {
+		if string(attr.Key) == key {
+			t.Errorf("attribute %q: want absent, got %q", key, attr.Value.String())
+		}
+	}
+}
+
+// metricAttr returns the value of key on the data point of the named float64
+// histogram whose gen_ai.tool.name is tool, or "" if none has it. Data point
+// order is not stable, so the point is picked by tool name, not by index.
+func metricAttr(t *testing.T, reader *sdkmetric.ManualReader, metric, tool, key string) string {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			hist, ok := m.Data.(metricdata.Histogram[float64])
+			if m.Name != metric || !ok {
+				continue
+			}
+			for _, dp := range hist.DataPoints {
+				name, _ := dp.Attributes.Value(attribute.Key("gen_ai.tool.name"))
+				if name.AsString() != tool {
+					continue
+				}
+				if v, found := dp.Attributes.Value(attribute.Key(key)); found {
+					return v.AsString()
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func findMetric(rm metricdata.ResourceMetrics, name string) bool {

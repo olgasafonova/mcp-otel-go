@@ -27,8 +27,13 @@ const (
 	// AttrGenAIPromptName is the name of the prompt being retrieved.
 	AttrGenAIPromptName = attribute.Key("gen_ai.prompt.name")
 
-	// AttrErrorType classifies the error.
+	// AttrErrorType classifies the error. Set only when the call failed.
 	AttrErrorType = attribute.Key("error.type")
+
+	// AttrRPCStatusCode is the JSON-RPC error code from the response, as a
+	// string (e.g., "-32602"). Set whenever the response carried one, including
+	// the caller-error codes that leave the span status Unset.
+	AttrRPCStatusCode = attribute.Key("rpc.status_code")
 )
 
 // instrumentationName is the OTel instrumentation scope name for this package.
@@ -89,24 +94,6 @@ func spanName(method, target string) string {
 		return method
 	}
 	return method + " " + target
-}
-
-// extractToolError checks if the result is a CallToolResult with IsError set.
-// The go-sdk converts tool handler errors into CallToolResult{IsError: true}
-// instead of propagating them as Go errors. GetError() returns the original
-// error on the server side; we fall back to "tool_error" if unavailable.
-//
-// The redact function controls how error messages are recorded. It is never
-// nil when called from the middleware (defaults to errorTypeName).
-func extractToolError(result mcp.Result, redact func(error) string) string {
-	ctr, ok := result.(*mcp.CallToolResult)
-	if !ok || !ctr.IsError {
-		return ""
-	}
-	if err := ctr.GetError(); err != nil {
-		return redact(err)
-	}
-	return "tool_error"
 }
 
 // appendTargetAttrs appends the method-specific OTel attribute directly to the

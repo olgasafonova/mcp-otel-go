@@ -53,10 +53,17 @@ This middleware catches both. It inspects `CallToolResult.IsError` after every `
 | Resource URI scheme | `mcp.resource.uri = "miro://"` (scheme-only by default; opt in to full URIs with `RedactURI: mcpotel.URIFull`) |
 | Prompt name | `gen_ai.prompt.name = "summarize"` |
 | Session ID | `mcp.session.id = "abc123"` |
-| Error type (both surfaces) | `error.type = "*errors.errorString"` |
+| Error type, failed calls only | `error.type = "tool_error"` (tool result with `isError`), `"-32603"` (JSON-RPC error code), or the Go type name for any other error |
+| JSON-RPC error code | `rpc.status_code = "-32602"` (set whenever the response carries one) |
 | Duration histogram | `mcp.server.operation.duration` (seconds) |
 
 All attribute names follow the [OTel semantic conventions for MCP](https://opentelemetry.io/docs/specs/semconv/gen-ai/mcp/).
+
+### Span status
+
+- **Success:** status is left `Unset`, as the OTel rules require. It is never set to `Ok`.
+- **Error:** status is `Error`, and its description is the output of `RedactError`.
+- **Caller errors are not errors.** The codes `-32700`, `-32600`, `-32601`, `-32602` (also sent for an unknown tool) and `-32002` mean the caller sent a request the server could not serve. The span records `rpc.status_code` and leaves the status `Unset`, with no `error.type`.
 
 ## Distributed tracing across the MCP boundary
 
@@ -108,7 +115,9 @@ Error messages from tool handlers can contain PII (e.g., `"user john@example.com
 
 ### Error redaction (on by default)
 
-By default, only the Go error type name is recorded (e.g., `*json.SyntaxError`), not the full error message. This is safe because type names are developer-defined and never contain user data.
+`RedactError` decides the span status description of a failed call. By default it is the Go error type name (e.g., `*json.SyntaxError`), not the full error message. This is safe because type names are developer-defined and never contain user data.
+
+`RedactError` never affects `error.type`, which always holds one of the low-cardinality values in the table above. So even with `ErrorMessageFull`, a message never becomes a metric attribute.
 
 ```go
 // Default behavior: records "*json.SyntaxError", not "invalid field: email john@example.com"
