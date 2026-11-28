@@ -1,0 +1,222 @@
+package mcpotel_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/olgasafonova/mcp-otel-go/mcpotel"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// pair is an instrumented client and server sharing one tracer provider, so
+// both sides' spans land in the same exporter.
+type pair struct {
+	cs      *mcp.ClientSession
+	spans   *tracetest.InMemoryExporter
+	metrics *sdkmetric.ManualReader
+}
+
+func setupPair(t *testing.T, clientCfg mcpotel.Config) pair {
+	t.Helper()
+
+	spans := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+
+	prop := propagation.TraceContext{}
+
+	s := mcp.NewServer(testImpl, nil)
+	s.AddReceivingMiddleware(mcpotel.Middleware(mcpotel.Config{
+		ServiceName: "server", TracerProvider: tp, MeterProvider: mp, Propagator: prop,
+	}))
+	mcp.AddTool(s, &mcp.Tool{Name: "greet"}, func(_ context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "hi"}}}, nil, nil
+	})
+
+	clientCfg.TracerProvider, clientCfg.MeterProvider, clientCfg.Propagator = tp, mp, prop
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+
+	ct, st := mcp.NewInMemoryTransports()
+	ss, err := s.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ss.Close() })
+
+	c := mcp.NewClient(testImpl, nil)
+	c.AddSendingMiddleware(mcpotel.ClientMiddleware(clientCfg))
+	cs, err := c.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+
+	return pair{cs: cs, spans: spans, metrics: reader}
+}
+
+// findSpanKind finds the span with the given name and kind; client and server
+// spans for one call share a name.
+func findSpanKind(spans tracetest.SpanStubs, name string, kind trace.SpanKind) *tracetest.SpanStub {
+	for i := range spans {
+		if spans[i].Name == name && spans[i].SpanKind == kind {
+			return &spans[i]
+		}
+	}
+	return nil
+}
+
+func TestClientMiddleware_ServerSpanJoinsClientTrace(t *testing.T) {
+	p := setupPair(t, mcpotel.Config{ServiceName: "client"})
+
+	if _, err := p.cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "greet"}); err != nil {
+		t.Fatal(err)
+	}
+
+	spans := p.spans.GetSpans()
+	client := findSpanKind(spans, "tools/call greet", trace.SpanKindClient)
+	server := findSpanKind(spans, "tools/call greet", trace.SpanKindServer)
+	if client == nil || server == nil {
+		t.Fatalf("want a client and a server span, got: %v", spanNames(spans))
+	}
+
+	if server.SpanContext.TraceID() != client.SpanContext.TraceID() {
+		t.Errorf("server span is in trace %s, client span in %s", server.SpanContext.TraceID(), client.SpanContext.TraceID())
+	}
+	if server.Parent.SpanID() != client.SpanContext.SpanID() {
+		t.Errorf("server span parent = %s, want the client span %s", server.Parent.SpanID(), client.SpanContext.SpanID())
+	}
+	if !server.Parent.IsRemote() {
+		t.Error("server span parent should be remote")
+	}
+
+	assertAttribute(t, client, "gen_ai.tool.name", "greet")
+	if client.Status.Code != codes.Unset {
+		t.Errorf("client span status on success: got %v, want Unset", client.Status.Code)
+	}
+}
+
+func TestClientMiddleware_ParentIsCallersSpan(t *testing.T) {
+	p := setupPair(t, mcpotel.Config{ServiceName: "client"})
+
+	// The application's own span should become the client span's parent.
+	tracer := sdktrace.NewTracerProvider().Tracer("app")
+	ctx, app := tracer.Start(context.Background(), "app")
+	defer app.End()
+
+	if _, err := p.cs.CallTool(ctx, &mcp.CallToolParams{Name: "greet"}); err != nil {
+		t.Fatal(err)
+	}
+
+	client := findSpanKind(p.spans.GetSpans(), "tools/call greet", trace.SpanKindClient)
+	if client == nil {
+		t.Fatal("no client span")
+	}
+	if client.Parent.SpanID() != app.SpanContext().SpanID() {
+		t.Errorf("client span parent = %s, want the app span %s", client.Parent.SpanID(), app.SpanContext().SpanID())
+	}
+}
+
+func TestClientMiddleware_DoesNotModifyCallersMeta(t *testing.T) {
+	p := setupPair(t, mcpotel.Config{ServiceName: "client"})
+
+	shared := map[string]any{"example.com/request-tag": "a"}
+	params := &mcp.CallToolParams{Name: "greet"}
+	params.SetMeta(shared)
+
+	if _, err := p.cs.CallTool(context.Background(), params); err != nil {
+		t.Fatal(err)
+	}
+
+	// go-sdk itself writes its io.modelcontextprotocol/* keys into the
+	// caller's map, so only our own keys are checked here.
+	for _, key := range []string{"traceparent", "tracestate"} {
+		if _, found := shared[key]; found {
+			t.Errorf("%s was written into the caller's _meta map: %v", key, shared)
+		}
+	}
+	sent := params.GetMeta()
+	if sent["traceparent"] == nil {
+		t.Errorf("traceparent not injected into the request's _meta: %v", sent)
+	}
+	if sent["example.com/request-tag"] != "a" {
+		t.Errorf("existing _meta entry lost: %v", sent)
+	}
+}
+
+func TestClientMiddleware_CallerErrorIsNotAnError(t *testing.T) {
+	p := setupPair(t, mcpotel.Config{ServiceName: "client"})
+
+	if _, err := p.cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "nonexistent"}); err == nil {
+		t.Fatal("expected an error calling a nonexistent tool")
+	}
+
+	client := findSpanKind(p.spans.GetSpans(), "tools/call nonexistent", trace.SpanKindClient)
+	if client == nil {
+		t.Fatal("no client span")
+	}
+	// The code survives the trip over the wire and is classified the same
+	// way on the client as on the server.
+	assertAttribute(t, client, "rpc.status_code", "-32602")
+	assertNoAttribute(t, client, "error.type")
+	if client.Status.Code != codes.Unset {
+		t.Errorf("client span status for -32602: got %v, want Unset", client.Status.Code)
+	}
+}
+
+func TestClientMiddleware_Filter(t *testing.T) {
+	p := setupPair(t, mcpotel.Config{
+		ServiceName: "client",
+		Filter:      func(method string) bool { return method != "tools/call" },
+	})
+
+	if _, err := p.cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "greet"}); err != nil {
+		t.Fatal(err)
+	}
+
+	spans := p.spans.GetSpans()
+	if findSpanKind(spans, "tools/call greet", trace.SpanKindClient) != nil {
+		t.Error("filtered method still got a client span")
+	}
+	// Filtered means not instrumented: no trace context is sent either, so
+	// the server span is a root.
+	server := findSpanKind(spans, "tools/call greet", trace.SpanKindServer)
+	if server == nil {
+		t.Fatal("no server span")
+	}
+	if server.Parent.IsValid() {
+		t.Error("server span has a parent although the client call was filtered")
+	}
+}
+
+func TestClientMiddleware_RecordsClientMetric(t *testing.T) {
+	p := setupPair(t, mcpotel.Config{ServiceName: "client"})
+
+	if _, err := p.cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "greet"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := p.metrics.Collect(context.Background(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	if !findMetric(rm, "mcp.client.operation.duration") {
+		t.Error("expected mcp.client.operation.duration to be recorded")
+	}
+	if !findMetric(rm, "mcp.server.operation.duration") {
+		t.Error("server metric should still be recorded alongside")
+	}
+}
