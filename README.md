@@ -78,6 +78,27 @@ layer.
 The middleware extracts that context before it starts its span, so the span
 becomes a child of the caller's span rather than a new root.
 
+### Instrumenting the client
+
+For the server to join a trace, the client has to send the context. If your
+client is also built on go-sdk, add `ClientMiddleware` to it. It takes the same
+`Config` as `Middleware`, with the same redaction defaults and `Filter`:
+
+```go
+client := mcp.NewClient(impl, nil)
+client.AddSendingMiddleware(mcpotel.ClientMiddleware(mcpotel.Config{
+    ServiceName: "my-mcp-client",
+}))
+```
+
+Each outgoing request and notification gets a `CLIENT` span and the
+`mcp.client.operation.duration` metric, and its `traceparent` is written into
+`params._meta`. The server span then becomes a child of the client span, in the
+same trace. Without it, every server span is the root of its own trace.
+
+The same middleware instruments requests a server sends to its client, such as
+sampling or elicitation: `server.AddSendingMiddleware(mcpotel.ClientMiddleware(cfg))`.
+
 **One gotcha, and it is the reason this can silently do nothing.** OTel's global
 default is a **no-op** propagator. An application that never calls
 `otel.SetTextMapPropagator` gets no propagation anywhere in its stack, including

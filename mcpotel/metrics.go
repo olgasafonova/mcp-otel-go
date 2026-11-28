@@ -13,13 +13,14 @@ type meters struct {
 	operationDuration metric.Float64Histogram
 }
 
-// newMeters creates the MCP metric instruments from the given MeterProvider.
-func newMeters(mp metric.MeterProvider) (*meters, error) {
+// newMeters creates the MCP metric instruments for one side of the connection
+// from the given MeterProvider.
+func newMeters(mp metric.MeterProvider, sd side) (*meters, error) {
 	meter := mp.Meter(instrumentationName)
 
 	opDuration, err := meter.Float64Histogram(
-		"mcp.server.operation.duration",
-		metric.WithDescription("Duration of MCP server operations"),
+		sd.durationMetric,
+		metric.WithDescription(sd.durationDescription),
 		metric.WithUnit("s"),
 	)
 	if err != nil {

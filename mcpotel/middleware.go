@@ -61,8 +61,9 @@ type Config struct {
 	// contain no user-identifiable data.
 	RedactURI func(uri string) string
 
-	// Propagator extracts inbound trace context from the request's `_meta`,
-	// linking this server's spans to the caller's trace. Defaults to
+	// Propagator carries trace context in the request's `_meta`. Middleware
+	// extracts it, linking the server's spans to the caller's trace;
+	// ClientMiddleware injects it into outgoing requests. Defaults to
 	// otel.GetTextMapPropagator().
 	//
 	// MCP revision 2026-07-28 documents the OpenTelemetry convention for
@@ -78,6 +79,7 @@ type Config struct {
 // resolved holds the immutable, pre-computed state for the middleware.
 // Created once during Middleware() and captured by the closure.
 type resolved struct {
+	spanKind   trace.SpanKind
 	tracer     trace.Tracer
 	meters     *meters
 	redactErr  func(error) string
@@ -86,7 +88,28 @@ type resolved struct {
 	propagator propagation.TextMapPropagator
 }
 
-func resolve(cfg Config) resolved {
+// side is what differs between instrumenting the receiving end of a call
+// (the server, Middleware) and the sending end (the client, ClientMiddleware).
+type side struct {
+	spanKind            trace.SpanKind
+	durationMetric      string
+	durationDescription string
+}
+
+var (
+	serverSide = side{
+		spanKind:            trace.SpanKindServer,
+		durationMetric:      "mcp.server.operation.duration",
+		durationDescription: "Duration of MCP server operations",
+	}
+	clientSide = side{
+		spanKind:            trace.SpanKindClient,
+		durationMetric:      "mcp.client.operation.duration",
+		durationDescription: "Duration of MCP client operations",
+	}
+)
+
+func resolve(cfg Config, sd side) resolved {
 	tp := cfg.TracerProvider
 	if tp == nil {
 		tp = otel.GetTracerProvider()
@@ -117,7 +140,7 @@ func resolve(cfg Config) resolved {
 		trace.WithInstrumentationVersion("0.1.0"),
 	)
 
-	m, err := newMeters(mp)
+	m, err := newMeters(mp, sd)
 	if err != nil {
 		// Metric registration should not fail in practice. If it does, the
 		// middleware still works (spans continue to be recorded), but the
@@ -133,6 +156,7 @@ func resolve(cfg Config) resolved {
 	}
 
 	return resolved{
+		spanKind:   sd.spanKind,
 		tracer:     tracer,
 		meters:     m,
 		redactErr:  redactErr,
@@ -152,7 +176,7 @@ func resolve(cfg Config) resolved {
 //	    ServiceName: "my-mcp-server",
 //	}))
 func Middleware(cfg Config) mcp.Middleware {
-	r := resolve(cfg)
+	r := resolve(cfg, serverSide)
 
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
@@ -174,7 +198,7 @@ func Middleware(cfg Config) mcp.Middleware {
 			ctx = r.propagator.Extract(ctx, carrierFor(req))
 
 			ctx, span := r.tracer.Start(ctx, spanName(method, displayTarget),
-				trace.WithSpanKind(trace.SpanKindServer),
+				trace.WithSpanKind(r.spanKind),
 				trace.WithAttributes(attrs...),
 			)
 			defer span.End()
