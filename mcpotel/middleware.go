@@ -10,7 +10,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
@@ -36,11 +35,16 @@ type Config struct {
 	// When nil, all methods are instrumented.
 	Filter func(method string) bool
 
-	// RedactError controls how error messages are recorded in spans and metrics.
-	// Error messages from tool handlers may contain PII (e.g., user emails,
-	// file paths). This function lets you sanitize or classify them.
+	// RedactError controls the span status description recorded for a failed
+	// call. Error messages from tool handlers may contain PII (e.g., user
+	// emails, file paths). This function lets you sanitize or classify them.
 	//
-	// When nil, defaults to recording the Go error type name only (e.g.,
+	// It does not affect error.type, which always follows the OTel MCP
+	// conventions: "tool_error" for a tool result with isError set, the
+	// JSON-RPC error code for a protocol error, and the Go type name
+	// otherwise. So a full message never becomes a metric attribute.
+	//
+	// When nil, defaults to the Go error type name only (e.g.,
 	// "*json.SyntaxError"), not the full message. Set to ErrorMessageFull
 	// to record complete error messages if your errors are known to be PII-free.
 	RedactError func(err error) string
@@ -138,15 +142,6 @@ func resolve(cfg Config) resolved {
 	}
 }
 
-// recordError sets the span error status and appends the error attribute
-// for both span and metric recording.
-func recordError(span trace.Span, attrs *[]attribute.KeyValue, errMsg string) {
-	span.SetStatus(codes.Error, errMsg)
-	errAttr := AttrErrorType.String(errMsg)
-	span.SetAttributes(errAttr)
-	*attrs = append(*attrs, errAttr)
-}
-
 // Middleware returns an MCP middleware that instruments every incoming method
 // call with OpenTelemetry spans and metrics.
 //
@@ -188,11 +183,7 @@ func Middleware(cfg Config) mcp.Middleware {
 			result, err := next(ctx, method, req)
 			duration := time.Since(start)
 
-			if errMsg := callErrMsg(result, err, r.redactErr); errMsg != "" {
-				recordError(span, &attrs, errMsg)
-			} else {
-				span.SetStatus(codes.Ok, "")
-			}
+			classifyOutcome(result, err, r.redactErr).record(span, &attrs)
 
 			if r.meters != nil {
 				r.meters.recordDuration(ctx, duration, attrs)
@@ -220,15 +211,6 @@ func requestAttrs(method, target string, req mcp.Request) []attribute.KeyValue {
 
 	appendTargetAttrs(&attrs, method, target)
 	return attrs
-}
-
-// callErrMsg determines the error message from either surface: a Go error
-// from the handler chain, or a tool result carrying IsError.
-func callErrMsg(result mcp.Result, err error, redact func(error) string) string {
-	if err != nil {
-		return redact(err)
-	}
-	return extractToolError(result, redact)
 }
 
 // --- Built-in redaction functions ---
