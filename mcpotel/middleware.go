@@ -137,7 +137,7 @@ func resolve(cfg Config, sd side) resolved {
 
 	tracer := tp.Tracer(
 		instrumentationName,
-		trace.WithInstrumentationVersion("0.1.0"),
+		trace.WithInstrumentationVersion(instrumentationVersion()),
 	)
 
 	m, err := newMeters(mp, sd)

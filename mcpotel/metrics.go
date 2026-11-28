@@ -16,7 +16,10 @@ type meters struct {
 // newMeters creates the MCP metric instruments for one side of the connection
 // from the given MeterProvider.
 func newMeters(mp metric.MeterProvider, sd side) (*meters, error) {
-	meter := mp.Meter(instrumentationName)
+	meter := mp.Meter(
+		instrumentationName,
+		metric.WithInstrumentationVersion(instrumentationVersion()),
+	)
 
 	opDuration, err := meter.Float64Histogram(
 		sd.durationMetric,
