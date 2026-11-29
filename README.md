@@ -13,7 +13,7 @@ The go-sdk doesn't include observability out of the box, and existing OpenTeleme
 
 ## Who is this for?
 
-You're building MCP servers in Go with the official go-sdk. You already have OTel infrastructure (Jaeger, Grafana Tempo, Prometheus, Datadog) and you want your MCP servers reporting into it. You shouldn't have to write custom instrumentation for every tool handler. Nothing else exists for Go today.
+You're building MCP servers in Go with the official go-sdk. You already have OTel infrastructure (Jaeger, Grafana Tempo, Prometheus, Datadog) and you want your MCP servers reporting into it. You shouldn't have to write custom instrumentation for every tool handler. If you'd rather send product analytics to PostHog than traces to your own OTel backend, PostHog's [`posthogmcpsdk`](https://posthog.com/docs/mcp-analytics/installation/go) (beta) also wraps go-sdk servers, but it has no OpenTelemetry export.
 
 ## Install
 
