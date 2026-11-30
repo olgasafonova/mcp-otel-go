@@ -2,6 +2,7 @@ package mcpotel_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,8 @@ type pair struct {
 	cs      *mcp.ClientSession
 	spans   *tracetest.InMemoryExporter
 	metrics *sdkmetric.ManualReader
+	// received is the _meta of the last greet call as the server saw it.
+	received *atomic.Pointer[map[string]any]
 }
 
 func setupPair(t *testing.T, clientCfg mcpotel.Config) pair {
@@ -41,7 +44,10 @@ func setupPair(t *testing.T, clientCfg mcpotel.Config) pair {
 	s.AddReceivingMiddleware(mcpotel.Middleware(mcpotel.Config{
 		ServiceName: "server", TracerProvider: tp, MeterProvider: mp, Propagator: prop,
 	}))
-	mcp.AddTool(s, &mcp.Tool{Name: "greet"}, func(_ context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
+	received := new(atomic.Pointer[map[string]any])
+	mcp.AddTool(s, &mcp.Tool{Name: "greet"}, func(_ context.Context, req *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
+		meta := req.Params.GetMeta()
+		received.Store(&meta)
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "hi"}}}, nil, nil
 	})
 
@@ -65,7 +71,7 @@ func setupPair(t *testing.T, clientCfg mcpotel.Config) pair {
 	}
 	t.Cleanup(func() { _ = cs.Close() })
 
-	return pair{cs: cs, spans: spans, metrics: reader}
+	return pair{cs: cs, spans: spans, metrics: reader, received: received}
 }
 
 // findSpanKind finds the span with the given name and kind; client and server
@@ -148,7 +154,14 @@ func TestClientMiddleware_DoesNotModifyCallersMeta(t *testing.T) {
 			t.Errorf("%s was written into the caller's _meta map: %v", key, shared)
 		}
 	}
-	sent := params.GetMeta()
+	// Check what reached the server, not params: since go-sdk v1.9.0,
+	// CallTool may send a copy of params, so the middleware's _meta is
+	// not visible on the caller's struct.
+	got := p.received.Load()
+	if got == nil {
+		t.Fatal("server never saw the greet call")
+	}
+	sent := *got
 	if sent["traceparent"] == nil {
 		t.Errorf("traceparent not injected into the request's _meta: %v", sent)
 	}
