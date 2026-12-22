@@ -33,12 +33,13 @@ bd close <id>         # Complete work
 
 ## Build & Test
 
-_Add your build and test commands here_
-
 ```bash
-# Example:
-# npm install
-# npm test
+make build          # go build ./...
+make test           # go test -race -failfast ./...
+make lint           # golangci-lint run ./... and go vet ./...
+make check          # lint, then test
+make bench          # benchmarks in ./mcpotel/
+go mod tidy -diff   # CI fails if go mod tidy would change go.mod or go.sum
 ```
 
 ## Architecture Overview
