@@ -41,11 +41,3 @@ make check          # lint, then test
 make bench          # benchmarks in ./mcpotel/
 go mod tidy -diff   # CI fails if go mod tidy would change go.mod or go.sum
 ```
-
-## Architecture Overview
-
-_Add a brief overview of your project architecture_
-
-## Conventions & Patterns
-
-_Add your project-specific conventions here_
