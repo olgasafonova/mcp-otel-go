@@ -52,7 +52,7 @@ This middleware catches both. It inspects `CallToolResult.IsError` after every `
 | Tool name | `gen_ai.tool.name = "miro_create_sticky"` |
 | Resource URI scheme | `mcp.resource.uri = "miro://"` (scheme-only by default; opt in to full URIs with `RedactURI: mcpotel.URIFull`) |
 | Prompt name | `gen_ai.prompt.name = "summarize"` |
-| Session ID | `mcp.session.id = "abc123"` |
+| Session ID, spans only | `mcp.session.id = "abc123"` (never on the metric, where every new session would add a series) |
 | Error type, failed calls only | `error.type = "tool_error"` (tool result with `isError`), `"-32603"` (JSON-RPC error code), or the Go type name for any other error |
 | JSON-RPC error code | `rpc.status_code = "-32602"` (set whenever the response carries one) |
 | Duration histogram | `mcp.server.operation.duration` (seconds) |
