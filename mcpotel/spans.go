@@ -33,7 +33,7 @@ const (
 
 	// AttrRPCStatusCode is the JSON-RPC error code from the response, as a
 	// string (e.g., "-32602"). Set whenever the response carried one, including
-	// the caller-error codes that leave the span status Unset.
+	// the caller-error codes that leave a server span's status Unset.
 	AttrRPCStatusCode = attribute.Key("rpc.status_code")
 )
 

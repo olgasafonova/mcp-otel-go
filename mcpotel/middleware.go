@@ -82,6 +82,7 @@ type resolved struct {
 	spanKind   trace.SpanKind
 	tracer     trace.Tracer
 	meters     *meters
+	notErrors  map[int64]struct{}
 	redactErr  func(error) string
 	redactURI  func(string) string
 	filter     func(string) bool
@@ -94,6 +95,9 @@ type side struct {
 	spanKind            trace.SpanKind
 	durationMetric      string
 	durationDescription string
+	// notErrors are the JSON-RPC codes that do not mark a call as failed on
+	// this side. Nil means every code does.
+	notErrors map[int64]struct{}
 }
 
 var (
@@ -101,6 +105,7 @@ var (
 		spanKind:            trace.SpanKindServer,
 		durationMetric:      "mcp.server.operation.duration",
 		durationDescription: "Duration of MCP server operations",
+		notErrors:           callerErrorCodes,
 	}
 	clientSide = side{
 		spanKind:            trace.SpanKindClient,
@@ -159,6 +164,7 @@ func resolve(cfg Config, sd side) resolved {
 		spanKind:   sd.spanKind,
 		tracer:     tracer,
 		meters:     m,
+		notErrors:  sd.notErrors,
 		redactErr:  redactErr,
 		redactURI:  redactURI,
 		filter:     cfg.Filter,
@@ -208,7 +214,7 @@ func Middleware(cfg Config) mcp.Middleware {
 			result, err := next(ctx, method, req)
 			duration := time.Since(start)
 
-			classifyOutcome(result, err, r.redactErr).record(span, &attrs)
+			classifyOutcome(result, err, r.notErrors, r.redactErr).record(span, &attrs)
 
 			if r.meters != nil {
 				r.meters.recordDuration(ctx, duration, attrs)

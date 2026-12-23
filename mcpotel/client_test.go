@@ -85,6 +85,32 @@ func findSpanKind(spans tracetest.SpanStubs, name string, kind trace.SpanKind) *
 	return nil
 }
 
+// callRecord is what one side wrote about a tool call: its span status, and the
+// rpc.status_code and error.type on its span and its metric.
+type callRecord struct {
+	status                      codes.Code
+	spanCode, spanErrorType     string
+	metricCode, metricErrorType string
+}
+
+// recorded returns what the side with the given span kind and metric wrote
+// about a call to tool.
+func (p pair) recorded(t *testing.T, tool string, kind trace.SpanKind, metric string) callRecord {
+	t.Helper()
+	span := findSpanKind(p.spans.GetSpans(), "tools/call "+tool, kind)
+	if span == nil {
+		t.Fatalf("no %v span for %s", kind, tool)
+	}
+	points := dataPoints(t, p.metrics, metric)
+	return callRecord{
+		status:          span.Status.Code,
+		spanCode:        spanAttr(*span, "rpc.status_code"),
+		spanErrorType:   spanAttr(*span, "error.type"),
+		metricCode:      metricAttr(points, tool, "rpc.status_code"),
+		metricErrorType: metricAttr(points, tool, "error.type"),
+	}
+}
+
 func TestClientMiddleware_ServerSpanJoinsClientTrace(t *testing.T) {
 	p := setupPair(t, mcpotel.Config{ServiceName: "client"})
 
@@ -170,23 +196,37 @@ func TestClientMiddleware_DoesNotModifyCallersMeta(t *testing.T) {
 	}
 }
 
-func TestClientMiddleware_CallerErrorIsNotAnError(t *testing.T) {
+// One call to an unknown tool, seen from both sides: the OTel MCP conventions
+// count -32602 as an error on the client and not on the server.
+func TestClientMiddleware_CallerErrorFailsOnlyTheClient(t *testing.T) {
 	p := setupPair(t, mcpotel.Config{ServiceName: "client"})
 
 	if _, err := p.cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "nonexistent"}); err == nil {
 		t.Fatal("expected an error calling a nonexistent tool")
 	}
 
-	client := findSpanKind(p.spans.GetSpans(), "tools/call nonexistent", trace.SpanKindClient)
-	if client == nil {
-		t.Fatal("no client span")
+	tests := []struct {
+		kind   trace.SpanKind
+		metric string
+		want   callRecord
+	}{
+		{trace.SpanKindClient, "mcp.client.operation.duration", callRecord{
+			status:   codes.Error,
+			spanCode: "-32602", spanErrorType: "-32602",
+			metricCode: "-32602", metricErrorType: "-32602",
+		}},
+		{trace.SpanKindServer, "mcp.server.operation.duration", callRecord{
+			status:     codes.Unset,
+			spanCode:   "-32602",
+			metricCode: "-32602",
+		}},
 	}
-	// The code survives the trip over the wire and is classified the same
-	// way on the client as on the server.
-	assertAttribute(t, client, "rpc.status_code", "-32602")
-	assertNoAttribute(t, client, "error.type")
-	if client.Status.Code != codes.Unset {
-		t.Errorf("client span status for -32602: got %v, want Unset", client.Status.Code)
+	for _, tc := range tests {
+		t.Run(tc.kind.String(), func(t *testing.T) {
+			if got := p.recorded(t, "nonexistent", tc.kind, tc.metric); got != tc.want {
+				t.Errorf("got %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 

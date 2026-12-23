@@ -3,6 +3,7 @@ package mcpotel
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -34,7 +35,7 @@ func TestClassifyOutcome(t *testing.T) {
 		{"tool error with cause", toolErrWithCause, nil,
 			outcome{errorType: "tool_error", description: "*errors.errorString"}},
 
-		// The five caller-error codes: recorded, but not errors.
+		// The five caller-error codes: recorded, but not errors on the server.
 		{"parse error", nil, wireErr(-32700), outcome{statusCode: "-32700"}},
 		{"invalid request", nil, wireErr(-32600), outcome{statusCode: "-32600"}},
 		{"method not found", nil, wireErr(-32601), outcome{statusCode: "-32601"}},
@@ -64,7 +65,7 @@ func TestClassifyOutcome(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := classifyOutcome(tc.result, tc.err, errorTypeName)
+			got := classifyOutcome(tc.result, tc.err, serverSide.notErrors, errorTypeName)
 			if got != tc.want {
 				t.Errorf("got %+v, want %+v", got, tc.want)
 			}
@@ -72,9 +73,20 @@ func TestClassifyOutcome(t *testing.T) {
 	}
 }
 
+// On the client every code is an error, including the ones the server excuses.
+func TestClassifyOutcome_ClientCountsEveryCode(t *testing.T) {
+	for code := range callerErrorCodes {
+		text := strconv.FormatInt(code, 10)
+		want := outcome{errorType: text, statusCode: text, description: "*jsonrpc2.WireError"}
+		if got := classifyOutcome(nil, wireErr(code), clientSide.notErrors, errorTypeName); got != want {
+			t.Errorf("%s: got %+v, want %+v", text, got, want)
+		}
+	}
+}
+
 // RedactError reaches only the description, never error.type.
 func TestClassifyOutcome_RedactOnlyInDescription(t *testing.T) {
-	got := classifyOutcome(nil, wireErr(-32603), ErrorMessageFull)
+	got := classifyOutcome(nil, wireErr(-32603), serverSide.notErrors, ErrorMessageFull)
 	if got.errorType != "-32603" {
 		t.Errorf("errorType: got %q, want %q", got.errorType, "-32603")
 	}
