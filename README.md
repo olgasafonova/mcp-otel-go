@@ -55,7 +55,7 @@ This middleware catches both. It inspects `CallToolResult.IsError` after every `
 | Session ID, spans only | `mcp.session.id = "abc123"` (never on the metric, where every new session would add a series) |
 | Error type, failed calls only | `error.type = "tool_error"` (tool result with `isError`), `"-32603"` (JSON-RPC error code), or the Go type name for any other error |
 | JSON-RPC error code | `rpc.status_code = "-32602"` (set whenever the response carries one) |
-| Duration histogram | `mcp.server.operation.duration` (seconds) |
+| Duration histogram | `mcp.server.operation.duration` (seconds, in buckets from 10 ms to 5 minutes; an SDK View can set others) |
 
 All attribute names follow the [OTel semantic conventions for MCP](https://opentelemetry.io/docs/specs/semconv/gen-ai/mcp/).
 

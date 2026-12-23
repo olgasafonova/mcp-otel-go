@@ -13,6 +13,12 @@ type meters struct {
 	operationDuration metric.Float64Histogram
 }
 
+// durationBuckets are the bucket boundaries, in seconds, that the OTel MCP
+// conventions recommend for the operation duration metrics. The SDK's default
+// boundaries suit milliseconds: with those, every call under 5 seconds lands
+// in one bucket. A View on the MeterProvider can still replace these.
+var durationBuckets = []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300}
+
 // newMeters creates the MCP metric instruments for one side of the connection
 // from the given MeterProvider.
 func newMeters(mp metric.MeterProvider, sd side) (*meters, error) {
@@ -25,6 +31,7 @@ func newMeters(mp metric.MeterProvider, sd side) (*meters, error) {
 		sd.durationMetric,
 		metric.WithDescription(sd.durationDescription),
 		metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(durationBuckets...),
 	)
 	if err != nil {
 		return nil, err
