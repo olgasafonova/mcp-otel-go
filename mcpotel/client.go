@@ -19,6 +19,10 @@ import (
 // RedactError, RedactURI and Filter behave identically, and Propagator is used
 // to inject rather than extract.
 //
+// Every JSON-RPC error code marks the call as failed here, including the
+// caller-error codes that Middleware does not count as errors. The OTel MCP
+// semantic conventions define the two sides this way.
+//
 // Usage:
 //
 //	client := mcp.NewClient(impl, opts)
@@ -60,7 +64,7 @@ func ClientMiddleware(cfg Config) mcp.Middleware {
 			result, err := next(ctx, method, req)
 			duration := time.Since(start)
 
-			classifyOutcome(result, err, r.redactErr).record(span, &attrs)
+			classifyOutcome(result, err, r.notErrors, r.redactErr).record(span, &attrs)
 
 			if r.meters != nil {
 				r.meters.recordDuration(ctx, duration, attrs)

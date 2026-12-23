@@ -15,9 +15,10 @@ import (
 // result carries isError: true, as the OTel MCP semantic conventions specify.
 const ErrorTypeToolError = "tool_error"
 
-// callerErrorCodes are the JSON-RPC codes that the OTel MCP semantic
-// conventions say SHOULD NOT be considered errors: the caller sent a request
-// the receiver could not serve. They are still recorded in rpc.status_code.
+// callerErrorCodes are the JSON-RPC codes that mean the caller sent a request
+// the receiver could not serve. The OTel MCP semantic conventions say they
+// SHOULD NOT be considered errors on the server, while on the client every code
+// is an error. Both sides record them in rpc.status_code.
 //
 // -32002 is the pre-SEP-2164 "Resource not found" code. go-sdk v1.7.0+ sends
 // -32602 instead by default, but a peer or MCPGODEBUG setting may still use it.
@@ -44,12 +45,13 @@ type outcome struct {
 }
 
 // classifyOutcome decides how a call is recorded, from either surface: a Go
-// error from the handler chain, or a tool result carrying IsError.
+// error from the handler chain, or a tool result carrying IsError. JSON-RPC
+// codes in notErrors are recorded without marking the call as failed.
 //
 // The redact function is never nil: resolve() defaults it to errorTypeName.
-func classifyOutcome(result mcp.Result, err error, redact func(error) string) outcome {
+func classifyOutcome(result mcp.Result, err error, notErrors map[int64]struct{}, redact func(error) string) outcome {
 	if err != nil {
-		return classifyError(err, redact)
+		return classifyError(err, notErrors, redact)
 	}
 	return classifyToolResult(result, redact)
 }
@@ -58,13 +60,13 @@ func classifyOutcome(result mcp.Result, err error, redact func(error) string) ou
 // recorded by its code, the same way the SDK finds the code it puts on the
 // wire. Any other error is recorded by its Go type name, the closest Go has
 // to the "canonical name of the exception" the conventions ask for.
-func classifyError(err error, redact func(error) string) outcome {
+func classifyError(err error, notErrors map[int64]struct{}, redact func(error) string) outcome {
 	code := rpcErrorCode(err)
 	if code == 0 {
 		return outcome{errorType: errorTypeName(err), description: redact(err)}
 	}
 	statusCode := strconv.FormatInt(code, 10)
-	if _, callerErr := callerErrorCodes[code]; callerErr {
+	if _, notError := notErrors[code]; notError {
 		return outcome{statusCode: statusCode}
 	}
 	return outcome{errorType: statusCode, statusCode: statusCode, description: redact(err)}

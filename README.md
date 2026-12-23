@@ -63,7 +63,10 @@ All attribute names follow the [OTel semantic conventions for MCP](https://opent
 
 - **Success:** status is left `Unset`, as the OTel rules require. It is never set to `Ok`.
 - **Error:** status is `Error`, and its description is the output of `RedactError`.
-- **Caller errors are not errors.** The codes `-32700`, `-32600`, `-32601`, `-32602` (also sent for an unknown tool) and `-32002` mean the caller sent a request the server could not serve. The span records `rpc.status_code` and leaves the status `Unset`, with no `error.type`.
+- **Caller errors are not errors on the server.** The codes `-32700`, `-32600`, `-32601`, `-32602` (also sent for an unknown tool) and `-32002` mean the caller sent a request the server could not serve. The server span records `rpc.status_code` and leaves the status `Unset`, with no `error.type`.
+- **On the client, every code is an error.** `ClientMiddleware` sets the status to `Error` for those codes too, with the code as `error.type`.
+
+Expect one client error on each connection to an older server. go-sdk asks for `server/discover` first, a server from before MCP `2026-07-28` rejects it, and go-sdk falls back to `initialize`. To leave that call out, [filter](#filtering-methods) `server/discover` in the client's `Config`.
 
 ## Distributed tracing across the MCP boundary
 
@@ -295,7 +298,7 @@ npx @modelcontextprotocol/inspector go run ./examples/otlp
 
 Connect in the Inspector UI, call the `greet` tool a few times. Then check your backend for:
 
-- `tools/call greet` spans with `mcp.method.name`, `gen_ai.tool.name`, `mcp.session.id` attributes
+- `tools/call greet` spans with `mcp.method.name` and `gen_ai.tool.name` attributes
 - `mcp.server.operation.duration` histogram
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` to override the default `localhost:4317`.
