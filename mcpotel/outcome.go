@@ -59,15 +59,25 @@ func classifyOutcome(result mcp.Result, err error, redact func(error) string) ou
 // wire. Any other error is recorded by its Go type name, the closest Go has
 // to the "canonical name of the exception" the conventions ask for.
 func classifyError(err error, redact func(error) string) outcome {
-	var wire *jsonrpc.Error
-	if errors.As(err, &wire) && wire != nil && wire.Code != 0 {
-		code := strconv.FormatInt(wire.Code, 10)
-		if _, callerErr := callerErrorCodes[wire.Code]; callerErr {
-			return outcome{statusCode: code}
-		}
-		return outcome{errorType: code, statusCode: code, description: redact(err)}
+	code := rpcErrorCode(err)
+	if code == 0 {
+		return outcome{errorType: errorTypeName(err), description: redact(err)}
 	}
-	return outcome{errorType: errorTypeName(err), description: redact(err)}
+	statusCode := strconv.FormatInt(code, 10)
+	if _, callerErr := callerErrorCodes[code]; callerErr {
+		return outcome{statusCode: statusCode}
+	}
+	return outcome{errorType: statusCode, statusCode: statusCode, description: redact(err)}
+}
+
+// rpcErrorCode returns the code of the JSON-RPC error in err's chain, or 0 if
+// there is none. An error whose code is 0 counts as having none.
+func rpcErrorCode(err error) int64 {
+	var wire *jsonrpc.Error
+	if errors.As(err, &wire) && wire != nil {
+		return wire.Code
+	}
+	return 0
 }
 
 // classifyToolResult handles a successful JSON-RPC call whose result may
@@ -75,8 +85,9 @@ func classifyError(err error, redact func(error) string) outcome {
 // CallToolResult{IsError: true} instead of returning them as Go errors.
 // GetError() returns the original error on the server side.
 func classifyToolResult(result mcp.Result, redact func(error) string) outcome {
-	ctr, ok := result.(*mcp.CallToolResult)
-	if !ok || ctr == nil || !ctr.IsError {
+	// ctr is also nil when result is some other type.
+	ctr, _ := result.(*mcp.CallToolResult)
+	if ctr == nil || !ctr.IsError {
 		return outcome{}
 	}
 	description := ErrorTypeToolError

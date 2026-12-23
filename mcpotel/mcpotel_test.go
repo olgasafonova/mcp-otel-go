@@ -3,6 +3,9 @@ package mcpotel_test
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -67,6 +70,27 @@ func connect(t *testing.T, s *mcp.Server) *mcp.ClientSession {
 	t.Cleanup(func() { _ = cs.Close() })
 
 	return cs
+}
+
+// callGreetOverHTTP opens a new session from an instrumented client and calls
+// the greet tool once.
+func callGreetOverHTTP(t *testing.T, url string, cfg mcpotel.Config) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c := mcp.NewClient(testImpl, nil)
+	c.AddSendingMiddleware(mcpotel.ClientMiddleware(cfg))
+	cs, err := c.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: url, DisableStandaloneSSE: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "greet"}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestMiddleware_ToolCall(t *testing.T) {
@@ -245,7 +269,8 @@ func TestMiddleware_RedactErrorFull(t *testing.T) {
 	// ...and never in error.type, which is also a metric attribute: a full
 	// message there would be high-cardinality and could carry PII.
 	assertAttribute(t, span, "error.type", "tool_error")
-	if got := metricAttr(t, metricReader, "mcp.server.operation.duration", "fail", "error.type"); got != "tool_error" {
+	points := dataPoints(t, metricReader, "mcp.server.operation.duration")
+	if got := metricAttr(points, "fail", "error.type"); got != "tool_error" {
 		t.Errorf("metric error.type: got %q, want %q", got, "tool_error")
 	}
 }
@@ -368,41 +393,48 @@ func TestMiddleware_Filter(t *testing.T) {
 	}
 }
 
-func TestMiddleware_SessionID(t *testing.T) {
-	s, spanExp, _ := setupServer(t, mcpotel.Config{
-		ServiceName: "test-server",
+// TestSessionID_OnSpansNotMetrics covers both middlewares. It runs over
+// streamable HTTP because the in-memory and stdio transports have no session
+// ID, so over those the attribute is absent everywhere and nothing is tested.
+func TestSessionID_OnSpansNotMetrics(t *testing.T) {
+	const sessions = 2
+
+	spanExp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	metricReader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+
+	cfg := mcpotel.Config{ServiceName: "test", TracerProvider: tp, MeterProvider: mp}
+
+	s := mcp.NewServer(testImpl, nil)
+	s.AddReceivingMiddleware(mcpotel.Middleware(cfg))
+	mcp.AddTool(s, &mcp.Tool{Name: "greet"}, func(_ context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "hi"}}}, nil, nil
 	})
+	httpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil))
+	t.Cleanup(httpServer.Close)
 
-	mcp.AddTool(s, &mcp.Tool{Name: "ping"}, func(_ context.Context, _ *mcp.CallToolRequest, args map[string]any) (*mcp.CallToolResult, any, error) {
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: "pong"}},
-		}, nil, nil
-	})
-
-	cs := connect(t, s)
-
-	ctx := context.Background()
-	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "ping"}); err != nil {
-		t.Fatal(err)
+	for range sessions {
+		callGreetOverHTTP(t, httpServer.URL, cfg)
 	}
 
-	spans := spanExp.GetSpans()
-	span := findSpan(spans, "tools/call ping")
-	if span == nil {
-		t.Fatalf("expected span 'tools/call ping', got spans: %v", spanNames(spans))
-	}
-
-	// Session ID should be present (in-memory transport assigns one)
-	hasSessionID := false
-	for _, attr := range span.Attributes {
-		if string(attr.Key) == "mcp.session.id" && attr.Value.AsString() != "" {
-			hasSessionID = true
-			break
+	// Spans: every call carries its session's ID, on both sides.
+	ids := map[string]int{}
+	for _, span := range spanExp.GetSpans() {
+		if span.Name == "tools/call greet" {
+			ids[spanAttr(span, "mcp.session.id")]++
 		}
 	}
-	if !hasSessionID {
-		t.Log("session ID attribute not found (may be empty for in-memory transport)")
+	if len(ids) != sessions || ids[""] != 0 {
+		t.Errorf("session IDs on tools/call spans: got %v, want %d distinct non-empty IDs", ids, sessions)
 	}
+
+	// Metrics: the sessions share one series.
+	assertOneGreetSeries(t, metricReader, "mcp.server.operation.duration", sessions)
+	assertOneGreetSeries(t, metricReader, "mcp.client.operation.duration", sessions)
 }
 
 func TestMiddleware_ResourceRead(t *testing.T) {
@@ -613,6 +645,16 @@ func assertAttribute(t *testing.T, span *tracetest.SpanStub, key, expected strin
 	t.Errorf("attribute %q not found on span %q", key, span.Name)
 }
 
+// spanAttr returns the string value of key on the span, or "" if absent.
+func spanAttr(span tracetest.SpanStub, key string) string {
+	for _, attr := range span.Attributes {
+		if string(attr.Key) == key {
+			return attr.Value.AsString()
+		}
+	}
+	return ""
+}
+
 func assertNoAttribute(t *testing.T, span *tracetest.SpanStub, key string) {
 	t.Helper()
 	for _, attr := range span.Attributes {
@@ -622,33 +664,57 @@ func assertNoAttribute(t *testing.T, span *tracetest.SpanStub, key string) {
 	}
 }
 
-// metricAttr returns the value of key on the data point of the named float64
-// histogram whose gen_ai.tool.name is tool, or "" if none has it. Data point
-// order is not stable, so the point is picked by tool name, not by index.
-func metricAttr(t *testing.T, reader *sdkmetric.ManualReader, metric, tool, key string) string {
+// metricAttr returns the value of key on the data point whose
+// gen_ai.tool.name is tool, or "" if none has it. Data point order is not
+// stable, so the point is picked by tool name, not by index.
+func metricAttr(points []metricdata.HistogramDataPoint[float64], tool, key string) string {
+	for _, dp := range points {
+		name, _ := dp.Attributes.Value(attribute.Key("gen_ai.tool.name"))
+		if name.AsString() != tool {
+			continue
+		}
+		if v, found := dp.Attributes.Value(attribute.Key(key)); found {
+			return v.AsString()
+		}
+	}
+	return ""
+}
+
+// dataPoints collects the data points of the named float64 histogram, one per
+// distinct attribute set.
+func dataPoints(t *testing.T, reader *sdkmetric.ManualReader, metric string) []metricdata.HistogramDataPoint[float64] {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
 	if err := reader.Collect(context.Background(), &rm); err != nil {
 		t.Fatal(err)
 	}
+	var points []metricdata.HistogramDataPoint[float64]
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
-			hist, ok := m.Data.(metricdata.Histogram[float64])
-			if m.Name != metric || !ok {
-				continue
-			}
-			for _, dp := range hist.DataPoints {
-				name, _ := dp.Attributes.Value(attribute.Key("gen_ai.tool.name"))
-				if name.AsString() != tool {
-					continue
-				}
-				if v, found := dp.Attributes.Value(attribute.Key(key)); found {
-					return v.AsString()
-				}
+			if hist, ok := m.Data.(metricdata.Histogram[float64]); ok && m.Name == metric {
+				points = append(points, hist.DataPoints...)
 			}
 		}
 	}
-	return ""
+	return points
+}
+
+// assertOneGreetSeries checks that every call to the greet tool landed in one
+// series of the metric, and that no series carries a session ID.
+func assertOneGreetSeries(t *testing.T, reader *sdkmetric.ManualReader, metric string, calls uint64) {
+	t.Helper()
+	var callsPerSeries []uint64
+	for _, dp := range dataPoints(t, reader, metric) {
+		if id, found := dp.Attributes.Value("mcp.session.id"); found {
+			t.Errorf("%s: a series carries mcp.session.id %q", metric, id.AsString())
+		}
+		if name, _ := dp.Attributes.Value("gen_ai.tool.name"); name.AsString() == "greet" {
+			callsPerSeries = append(callsPerSeries, dp.Count)
+		}
+	}
+	if !slices.Equal(callsPerSeries, []uint64{calls}) {
+		t.Errorf("%s: greet calls per series: got %v, want one series with %d", metric, callsPerSeries, calls)
+	}
 }
 
 func findMetric(rm metricdata.ResourceMetrics, name string) bool {

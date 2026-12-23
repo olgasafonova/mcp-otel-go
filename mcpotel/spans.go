@@ -15,7 +15,8 @@ const (
 	// AttrMCPMethodName is the MCP method being called (e.g., "tools/call").
 	AttrMCPMethodName = attribute.Key("mcp.method.name")
 
-	// AttrMCPSessionID identifies the MCP session.
+	// AttrMCPSessionID identifies the MCP session. Recorded on spans only: on a
+	// metric, every new session would add a series.
 	AttrMCPSessionID = attribute.Key("mcp.session.id")
 
 	// AttrMCPResourceURI is the URI of the resource being read.

@@ -185,7 +185,7 @@ func Middleware(cfg Config) mcp.Middleware {
 			}
 
 			displayTarget := displayedTarget(method, extractTarget(method, req), r.redactURI)
-			attrs := requestAttrs(method, displayTarget, req)
+			attrs := requestAttrs(method, displayTarget)
 
 			// SEP-414: link this span to the caller's trace by extracting W3C
 			// trace context from the request's `_meta` BEFORE starting the
@@ -200,6 +200,7 @@ func Middleware(cfg Config) mcp.Middleware {
 			ctx, span := r.tracer.Start(ctx, spanName(method, displayTarget),
 				trace.WithSpanKind(r.spanKind),
 				trace.WithAttributes(attrs...),
+				trace.WithAttributes(sessionAttrs(req)...),
 			)
 			defer span.End()
 
@@ -218,23 +219,33 @@ func Middleware(cfg Config) mcp.Middleware {
 	}
 }
 
-// requestAttrs builds the span and metric attributes for an incoming call.
-// Pre-allocates for the common case: method + session + target + error.
-func requestAttrs(method, target string, req mcp.Request) []attribute.KeyValue {
+// requestAttrs builds the attributes shared by the span and the duration
+// metric. Each distinct combination of them is a separate metric series, so
+// anything unique per session or per request belongs in sessionAttrs instead.
+// Pre-allocates for the largest case: method + target + status code + error.
+func requestAttrs(method, target string) []attribute.KeyValue {
 	attrs := make([]attribute.KeyValue, 0, 4)
 	attrs = append(attrs, AttrMCPMethodName.String(method))
-
-	// isNilRef rather than `!= nil`: GetSession returns the request's session
-	// field verbatim, so an unpopulated one is a typed nil and ID() would
-	// read a field off the nil receiver.
-	if session := req.GetSession(); !isNilRef(session) {
-		if id := session.ID(); id != "" {
-			attrs = append(attrs, AttrMCPSessionID.String(id))
-		}
-	}
-
 	appendTargetAttrs(&attrs, method, target)
 	return attrs
+}
+
+// sessionAttrs builds the attributes recorded on the span only. The OTel MCP
+// conventions list mcp.session.id for spans and not for metrics, where every
+// new session would add a series.
+func sessionAttrs(req mcp.Request) []attribute.KeyValue {
+	// isNilRef rather than `== nil`: GetSession returns the request's session
+	// field verbatim, so an unpopulated one is a typed nil and ID() would
+	// read a field off the nil receiver.
+	session := req.GetSession()
+	if isNilRef(session) {
+		return nil
+	}
+	id := session.ID()
+	if id == "" {
+		return nil
+	}
+	return []attribute.KeyValue{AttrMCPSessionID.String(id)}
 }
 
 // --- Built-in redaction functions ---

@@ -58,6 +58,8 @@ func TestClassifyOutcome(t *testing.T) {
 			outcome{errorType: "*errors.errorString", description: "*errors.errorString"}},
 		{"code 0", nil, wireErr(0),
 			outcome{errorType: "*jsonrpc2.WireError", description: "*jsonrpc2.WireError"}},
+		{"typed nil JSON-RPC error", nil, (*jsonrpc.Error)(nil),
+			outcome{errorType: "*jsonrpc2.WireError", description: "*jsonrpc2.WireError"}},
 	}
 
 	for _, tc := range tests {

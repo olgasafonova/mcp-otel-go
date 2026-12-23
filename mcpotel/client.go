@@ -43,11 +43,12 @@ func ClientMiddleware(cfg Config) mcp.Middleware {
 			}
 
 			displayTarget := displayedTarget(method, extractTarget(method, req), r.redactURI)
-			attrs := requestAttrs(method, displayTarget, req)
+			attrs := requestAttrs(method, displayTarget)
 
 			ctx, span := r.tracer.Start(ctx, spanName(method, displayTarget),
 				trace.WithSpanKind(r.spanKind),
 				trace.WithAttributes(attrs...),
+				trace.WithAttributes(sessionAttrs(req)...),
 			)
 			defer span.End()
 
